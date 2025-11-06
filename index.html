@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Relógio Mundial — Fuso e Clima Automático</title>
+
+  <!-- Leaflet -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <style>
+    :root{
+      --bg:#e9f1f8; --card:#fff; --muted:#4f5d75; --accent:#007bff;
+    }
+    body{margin:0;font-family:Inter,system-ui,Arial; background:linear-gradient(180deg,var(--bg),#dbe7f2); color:#111; display:flex; flex-direction:column; align-items:center; min-height:100vh}
+    header{width:100%; padding:12px 10px; display:flex; justify-content:center; gap:12px; align-items:center}
+    #searchBox{width:60%; max-width:420px; padding:8px 10px; border-radius:8px; border:1px solid #ccc}
+    #map{width:100%; max-width:1200px; height:68vh; border-radius:12px; box-shadow:0 6px 24px rgba(0,0,0,0.12); overflow:hidden}
+    .info-card{width:100%; max-width:720px; margin:18px 0; background:var(--card); padding:16px; border-radius:12px; box-shadow:0 4px 18px rgba(0,0,0,0.08); text-align:center; border:1px solid #e6edf6}
+    .time{font-size:44px; font-weight:700}
+    .temp{font-size:28px; color:var(--accent); margin-top:6px}
+    .meta{color:var(--muted); margin-top:8px}
+    #suggestions{position:absolute; top:56px; max-width:420px; width:60%; background:#fff; border-radius:8px; box-shadow:0 6px 18px rgba(0,0,0,0.12); overflow:hidden; z-index:1200}
+    #suggestions .item{padding:8px 10px; display:flex; align-items:center; gap:8px; cursor:pointer}
+    #suggestions .item:hover{background:#f4f6fa}
+    .flag{width:22px; height:16px}
+    .small{font-size:13px; color:#666}
+  </style>
+</head>
+<body>
+  <header>
+    <input id="searchBox" placeholder="Buscar país ou cidade..." />
+    <div id="suggestions" style="display:none"></div>
+  </header>
+
+  <div id="map"></div>
+
+  <div class="info-card">
+    <div id="place" class="small">Aproxime e mova o mapa para selecionar uma cidade (zoom ≥ 8)</div>
+    <div id="time" class="time">--:--:--</div>
+    <div id="temp" class="temp">-- °C</div>
+    <div id="meta" class="meta">Aguardando ação do usuário</div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    // ---------- Config ----------
+    const AUTO_ZOOM_THRESHOLD = 8;    // zoom mínimo para buscar cidade
+    const DEBOUNCE_MS = 800;          // aguarda ao mover/zoom antes de chamar APIs
+    // ----------------------------
+
+    // Inicializa mapa com camada satélite (Esri) para visual mais "tipo Earth"
+    const map = L.map('map').setView([0, 10], 2);
+    const esri = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+      attribution: 'Tiles © Esri &mdash; Source: Esri, Maxar, Earthstar Geographics'
+    }).addTo(map);
+
+    // linhas de fusos horários aproximadas (aqui só como guias verticais a cada 15°)
+    for(let lon=-180; lon<=180; lon+=15){
+      L.polyline([[85,lon],[-85,lon]], {color:'#fff', weight:1, opacity:0.25, dashArray:'6,6'}).addTo(map);
+    }
+
+    // elementos UI
+    const timeEl = document.getElementById('time');
+    const tempEl = document.getElementById('temp');
+    const metaEl = document.getElementById('meta');
+    const placeEl = document.getElementById('place');
+
+    // debounce helper
+    let debounceTimer = null;
+    function scheduleUpdate() {
+      if(debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => updateFromCenter(), DEBOUNCE_MS);
+    }
+
+    // chamado quando o centro/zoom muda e debounce passa
+    async function updateFromCenter(){
+      const center = map.getCenter();
+      const zoom = map.getZoom();
+
+      if(zoom < AUTO_ZOOM_THRESHOLD){
+        placeEl.textContent = `Zoom atual: ${zoom}. Aproxime (zoom ≥ ${AUTO_ZOOM_THRESHOLD}) para detectar cidade e clima.`;
+        metaEl.textContent = 'Aproxime o mapa para ativar atualização automática.';
+        timeEl.textContent = '--:--:--';
+        tempEl.textContent = '-- °C';
+        return;
+      }
+
+      placeEl.textContent = 'Detectando cidade...';
+      metaEl.textContent = 'Buscando fuso horário e clima...';
+      timeEl.textContent = '--:--:--';
+      tempEl.textContent = '-- °C';
+
+      try {
+        // Reverse geocoding via Nominatim
+        const revRes = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${center.lat}&lon=${center.lng}&zoom=10&addressdetails=1&accept-language=pt-BR`);
+        const revJson = await revRes.json();
+        const addr = revJson.address || {};
+        const city = addr.city || addr.town || addr.village || addr.county || addr.state || '';
+        const country = addr.country || '';
+        const countryCode = addr.country_code ? addr.country_code.toUpperCase() : '';
+        const placeName = [city, country].filter(Boolean).join(' — ');
+        placeEl.innerHTML = `${flagEmoji(countryCode)} ${placeName || revJson.display_name || 'Local desconhecido'}`;
+
+        // Timezone (timeapi.io)
+        let tz = 'UTC';
+        try {
+          const tzRes = await fetch(`https://timeapi.io/api/TimeZone/coordinate?latitude=${center.lat}&longitude=${center.lng}`);
+          const tzJson = await tzRes.json();
+          tz = tzJson.timeZone || 'UTC';
+        } catch { tz = 'UTC'; }
+
+        // Clima (Open-Meteo)
+        let temperatureText = '-- °C';
+        try {
+          const wRes = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${center.lat}&longitude=${center.lng}&current_weather=true`);
+          const wJson = await wRes.json();
+          const tempVal = wJson.current_weather?.temperature;
+          if(typeof tempVal === 'number') temperatureText = `${tempVal.toFixed(1)} °C`;
+        } catch { temperatureText = '-- °C'; }
+
+        tempEl.textContent = temperatureText;
+        metaEl.textContent = `Fuso horário: ${tz} • Zoom: ${zoom}`;
+        updateClockForTimezone(tz);
+
+      } catch (err) {
+        placeEl.textContent = 'Erro ao detectar local.';
+        metaEl.textContent = 'Tente novamente movendo o mapa.';
+        console.error(err);
+      }
+    }
+
+    let clockInterval = null;
+    function updateClockForTimezone(tz){
+      if(clockInterval) clearInterval(clockInterval);
+      function tick(){
+        try{
+          const now = new Date();
+          const s = new Intl.DateTimeFormat('pt-BR', { hour:'2-digit', minute:'2-digit', second:'2-digit', timeZone: tz }).format(now);
+          timeEl.textContent = s;
+        } catch{ timeEl.textContent = '--:--:--'; }
+      }
+      tick();
+      clockInterval = setInterval(tick, 1000);
+    }
+
+    function flagEmoji(countryCode){
+      if(!countryCode || countryCode.length !== 2) return '🏳️';
+      const codePoints = countryCode.toUpperCase().split('').map(c => 127397 + c.charCodeAt(0));
+      return String.fromCodePoint(...codePoints);
+    }
+
+    map.on('moveend', scheduleUpdate);
+    map.on('zoomend', scheduleUpdate);
+    map.on('click', scheduleUpdate);
+
+    // --------- Busca com autocomplete ----------
+    const searchBox = document.getElementById('searchBox');
+    const suggestions = document.getElementById('suggestions');
+    let searchTimer = null;
+    searchBox.addEventListener('input', () => {
+      const q = searchBox.value.trim();
+      suggestions.style.display = 'none';
+      suggestions.innerHTML = '';
+      if(searchTimer) clearTimeout(searchTimer);
+      if(q.length < 2) return;
+      searchTimer = setTimeout(async () => {
+        try {
+          const resp = await fetch(`https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=6&q=${encodeURIComponent(q)}`);
+          const arr = await resp.json();
+          if(!arr || arr.length === 0) return;
+          suggestions.innerHTML = '';
+          arr.forEach(p => {
+            const item = document.createElement('div');
+            item.className = 'item';
+            const cc = p.address?.country_code ? p.address.country_code.toUpperCase() : '';
+            item.innerHTML = `<span class="flag">${flagEmoji(cc)}</span><div style="flex:1">${p.display_name}</div>`;
+            item.addEventListener('click', () => {
+              map.setView([parseFloat(p.lat), parseFloat(p.lon)], 10);
+              suggestions.style.display = 'none';
+              searchBox.value = p.display_name;
+              scheduleUpdate();
+            });
+            suggestions.appendChild(item);
+          });
+          suggestions.style.display = 'block';
+        } catch(e) { console.error(e); }
+      }, 350);
+    });
+    document.addEventListener('click', ev => {
+      if(!ev.target.closest('#searchBox')) suggestions.style.display = 'none';
+    });
+
+    // instrução inicial
+    placeEl.textContent = `Aproxime (zoom ≥ ${AUTO_ZOOM_THRESHOLD}) e mova o mapa para detectar cidade, fuso e temperatura automaticamente.`;
+  </script>
+</body>
+</html>
